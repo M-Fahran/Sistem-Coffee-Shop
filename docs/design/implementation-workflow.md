@@ -38,6 +38,7 @@ changes it. Each slice ends with a green build and evidence.**
 | 3 — `ordering` module | **done** | legacy order stack ported to `internal/modules/ordering/internal`; customer + staff order routes mounted |
 | 4 — payment lifecycle | **done** (folded into ordering) | cash settle + gateway webhook mounted; exactly-once verified |
 | 5 — `notification`/outbox | **done** | outbox repo + worker are a module, started in bootstrap; invoices delivered |
+| 6 — Keycloak RBAC | **done** | realm import; JWKS token validation; roles from `realm_access`; local users linked via `keycloak_sub` |
 
 **Verification (measured 2026-12-08):**
 - `go build ./...` → BUILD_OK; `go vet ./...` → VET_OK; `go test ./...` → TEST_OK.

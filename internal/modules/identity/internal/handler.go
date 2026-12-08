@@ -17,10 +17,6 @@ func NewHandler(svc *Service) *Handler {
 	return &Handler{svc: svc}
 }
 
-// loginResponse mengunci bentuk respons login.
-//
-// Sebelumnya pakai gin.H (map[string]any), jadi typo "toke" alih-alih
-// "token" baru ketahuan di frontend. Dengan struct, compiler yang menangkap.
 type loginResponse struct {
 	Token     string    `json:"token"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -35,6 +31,9 @@ type userView struct {
 }
 
 // Login POST /api/v1/auth/login
+//
+// Compatibility proxy: exchanges email+password at Keycloak's token endpoint
+// and returns the access token. The API never checks the password itself.
 func (h *Handler) Login(c *gin.Context) {
 	var req LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -42,7 +41,7 @@ func (h *Handler) Login(c *gin.Context) {
 		return
 	}
 
-	result, err := h.svc.Auth(c.Request.Context(), req)
+	result, err := h.svc.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -55,31 +54,15 @@ func (h *Handler) Login(c *gin.Context) {
 			ID:       result.User.ID,
 			Email:    result.User.Email,
 			Username: result.User.Username,
-			// Role disajikan sebagai string ("admin"/"cashier"), bukan angka —
-			// kontrak API tetap terbaca meski di database SMALLINT.
-			Role: result.User.Role.String(),
+			Role:     result.Primary,
 		},
 	})
 }
 
 // Logout POST /api/v1/auth/logout
 //
-// Mencabut token yang sedang dipakai saja. jti dan waktu kedaluwarsa diambil
-// dari context yang diisi RequireStaff — bukan dari body request, supaya
-// tidak ada yang bisa mencabut token milik orang lain.
+// Access tokens are short-lived (5 min) and stateless; logout is the client
+// discarding the token. Central revocation is a Keycloak concern, not this API.
 func (h *Handler) Logout(c *gin.Context) {
-	jti, ok := TokenID(c)
-	if !ok {
-		_ = c.Error(exception.Unauthorized("AUTH_401", "authentication required"))
-		return
-	}
-
-	expiresAt, _ := ExpiresAt(c)
-
-	if err := h.svc.Logout(c.Request.Context(), jti, expiresAt); err != nil {
-		_ = c.Error(err)
-		return
-	}
-
-	response.OK(c, "logged out successfully", nil)
+	response.NoContent(c)
 }

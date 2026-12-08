@@ -39,7 +39,7 @@ func NewModule(
 	paymentSvc := internal.NewPaymentService(paymentRepo, ordersRepo, gateway, log)
 
 	return &Module{
-		orders:  internal.NewOrdersController(ordersSvc),
+		orders:  internal.NewOrdersController(ordersSvc, paymentSvc),
 		payment: internal.NewPaymentController(paymentSvc, fake),
 		cfg:     cfg,
 	}
@@ -60,12 +60,14 @@ func (m *Module) RegisterRoutes(g httpx.RouteGroups, rdb *config.RedisClient) {
 	// Pelanggan — table diambil dari session, bukan body.
 	g.Customer.POST("/orders", middleware.RateLimitCreate(rdb), m.orders.CreateCustomerOrder)
 	g.Customer.GET("/orders/:id", middleware.RateLimitGet(rdb), m.orders.GetCustomerOrder)
+	g.Customer.POST("/orders/:id/charge", middleware.RateLimitCreate(rdb), m.orders.ChargeCustomerOrder)
 
 	// Kasir.
 	g.Staff.POST("/orders", middleware.RateLimitCreate(rdb), m.orders.CreateCashierOrder)
 	g.Staff.GET("/orders", middleware.RateLimitGet(rdb), m.orders.GetAllOrders)
 	g.Staff.GET("/orders/:id", middleware.RateLimitGet(rdb), m.orders.GetOrderDetail)
 	g.Staff.PATCH("/orders/:id/status", middleware.RateLimitUpdate(rdb), m.orders.UpdateStatus)
+	g.Staff.POST("/orders/:id/charge", middleware.RateLimitCreate(rdb), m.orders.ChargeOrder)
 	g.Staff.POST("/orders/:id/settle-cash", middleware.RateLimitUpdate(rdb), m.payment.SettleCash)
 
 	// Webhook gateway — tanpa auth, keamanannya dari verifikasi signature.

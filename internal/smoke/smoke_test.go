@@ -8,15 +8,12 @@ package smoke
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const base = "http://localhost:8080/api/v1"
@@ -80,12 +77,73 @@ func TestEndToEnd(t *testing.T) {
 	admin := login(t, "bimbim@coffeeshop.id")
 	cashier := login(t, "budi@coffeeshop.id")
 
+	// AC-2: wrong password is rejected by Keycloak via the proxy.
+	if status, _ := request(t, "POST", "/auth/login", "", map[string]string{
+		"email": "bimbim@coffeeshop.id", "password": "wrong-password",
+	}); status != 401 {
+		t.Fatalf("wrong password: status %d, want 401", status)
+	}
+
+	// AC-3: cashier cannot write the catalog (admin-only).
+	if status, _ := request(t, "POST", "/products", cashier, map[string]any{}); status != 403 {
+		t.Fatalf("cashier product create: status %d, want 403", status)
+	}
+
+	// AC-5: a staff token is not a customer table session.
+	if status, _ := request(t, "GET", "/customer/menu", admin, nil); status != 401 {
+		t.Fatalf("staff token on customer route: status %d, want 401", status)
+	}
+
 	// Auth boundary.
 	if status, _ := request(t, "GET", "/orders", "", nil); status != 401 {
 		t.Fatalf("orders without token: status %d, want 401", status)
 	}
 	if status, _ := request(t, "GET", "/orders", admin, nil); status != 200 {
 		t.Fatalf("orders with admin token: status %d, want 200", status)
+	}
+
+	// FR-7.3: every response carries the request id.
+	{
+		req, _ := http.NewRequest("GET", base+"/orders", nil)
+		req.Header.Set("Authorization", "Bearer "+admin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request-id check: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.Header.Get("X-Request-ID") == "" {
+			t.Fatal("missing X-Request-ID response header")
+		}
+	}
+
+	// FR-7.4: health reflects DB and cache.
+	{
+		resp, err := http.Get("http://localhost:8080/health")
+		if err != nil {
+			t.Fatalf("health: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("health: status %d, want 200", resp.StatusCode)
+		}
+	}
+
+	// FR-7.1: order list supports filters + pagination.
+	{
+		status, list := request(t, "GET", "/orders?status=pending&per_page=5", admin, nil)
+		if status != 200 {
+			t.Fatalf("order list: status %d body %v", status, list)
+		}
+		data, _ := list["data"].(map[string]any)
+		if data == nil {
+			t.Fatalf("order list: data missing: %v", list)
+		}
+		if _, ok := data["items"].([]any); !ok {
+			t.Fatalf("order list: items missing: %v", data)
+		}
+		if _, ok := data["meta"].(map[string]any); !ok {
+			t.Fatalf("order list: meta missing: %v", data)
+		}
 	}
 
 	// Get an active table's QR token via the admin endpoint.
@@ -200,7 +258,17 @@ func TestEndToEnd(t *testing.T) {
 	}
 	onlineID := int64(o3["data"].(map[string]any)["id"].(float64))
 
-	ref, amount := paymentRefFor(t, onlineID)
+	// FR-5.2: obtain the gateway instruction through the API.
+	status, charge := request(t, "POST", fmt.Sprintf("/customer/orders/%d/charge", onlineID), sessionToken, nil)
+	if status != 200 {
+		t.Fatalf("charge: status %d body %v", status, charge)
+	}
+	inst, _ := charge["data"].(map[string]any)
+	ref, _ := inst["payment_ref"].(string)
+	amount, _ := inst["amount"].(float64)
+	if ref == "" || amount <= 0 {
+		t.Fatalf("charge instruction missing payment_ref/amount: %v", inst)
+	}
 	notice := map[string]any{"payment_ref": ref, "status": "paid", "amount": amount}
 
 	status, body := request(t, "POST", "/dev/simulate-payment", "", notice)
@@ -220,30 +288,6 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("online order status = %v, want confirmed", got)
 	}
 	t.Logf("online order %d confirmed after duplicate webhook", onlineID)
-}
-
-// paymentRefFor reads the payment reference and amount the webhook must echo.
-// Dev-only (build tag smoke); uses the seeded local database.
-func paymentRefFor(t *testing.T, orderID int64) (string, float64) {
-	t.Helper()
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, "postgres://root:123@127.0.0.1:5432/coffeeshop_db?sslmode=disable")
-	if err != nil {
-		t.Fatalf("pgxpool: %v", err)
-	}
-	defer pool.Close()
-
-	var ref string
-	var amount int64
-	err = pool.QueryRow(ctx, `
-		SELECT pt.payment_ref, pt.amount
-		FROM payment_transactions pt
-		JOIN orders o ON o.payment_id = pt.id
-		WHERE o.id = $1`, orderID).Scan(&ref, &amount)
-	if err != nil {
-		t.Fatalf("payment ref for order %d: %v", orderID, err)
-	}
-	return ref, float64(amount)
 }
 
 func sliceOf(v any) []any {

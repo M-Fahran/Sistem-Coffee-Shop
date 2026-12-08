@@ -43,8 +43,8 @@ func NewOrdersService(
 // Read
 // ============================================================================
 
-func (s *OrdersService) GetAllOrders(ctx context.Context) ([]Order, error) {
-	return s.repo.GetAllOrders(ctx)
+func (s *OrdersService) GetAllOrders(ctx context.Context, f ListOrdersFilter) ([]Order, int, error) {
+	return s.repo.GetAllOrders(ctx, f)
 }
 
 func (s *OrdersService) GetOrderByID(ctx context.Context, orderID int64) (Order, error) {

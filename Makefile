@@ -8,7 +8,7 @@
 #   make sh       shell di dalam container Go
 #   make down     matikan (data tetap)
 #   make reset    hapus semua data lalu setup ulang
-#   make auth     nyalakan Keycloak (nanti)
+#   make auth     pastikan Keycloak jalan (sudah ikut `make up`)
 #   make prod     build image production
 # ============================================================================
 
@@ -20,6 +20,7 @@ up:
 	@echo "  API      → http://localhost:8080"
 	@echo "  Adminer  → http://localhost:8082  (root / 123, server: postgres)"
 	@echo "  Mailpit  → http://localhost:8025"
+	@echo "  Keycloak → http://localhost:8081  (admin / admin)"
 	@echo ""
 	@echo "  Log aplikasi: make logs"
 	@echo ""
@@ -47,7 +48,7 @@ reset:
 	$(MAKE) up
 
 auth:
-	docker compose --profile auth up -d
+	docker compose up -d keycloak
 	@echo "  Keycloak → http://localhost:8081  (admin / admin)"
 
 prod:

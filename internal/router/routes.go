@@ -1,8 +1,11 @@
 package router
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -22,11 +25,13 @@ func SetupRouter(r *gin.Engine, pool *config.Pool, rdb *config.RedisClient, cfg 
 	log := slog.Default()
 	rev := cache.NewRevocationStore(rdb)
 
+	// Health: DB is required; Redis down is reported as degraded, not fatal.
+	r.GET("/health", healthHandler(pool, rdb))
+
 	identityMod, err := identity.New(identity.Deps{
-		Config:     cfg,
-		Pool:       pool,
-		Redis:      rdb,
-		Revocation: rev,
+		Config: cfg,
+		Pool:   pool,
+		Redis:  rdb,
 	})
 	if err != nil {
 		return fmt.Errorf("identity module: %w", err)
@@ -66,4 +71,33 @@ func SetupRouter(r *gin.Engine, pool *config.Pool, rdb *config.RedisClient, cfg 
 	orderingMod.RegisterRoutes(groups, rdb)
 
 	return nil
+}
+
+// healthHandler reports DB and Redis reachability. A down database makes the
+// instance unavailable; a down cache degrades it (the app serves with fail-open
+// revocation), so that is 200 with status "degraded".
+func healthHandler(pool *config.Pool, rdb *config.RedisClient) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		dbErr := pool.Ping(ctx)
+		redisErr := rdb.Ping(ctx).Err()
+
+		body := gin.H{"status": "ok", "db": "ok", "redis": "ok"}
+		code := http.StatusOK
+
+		if dbErr != nil {
+			code = http.StatusServiceUnavailable
+			body["status"] = "unavailable"
+			body["db"] = dbErr.Error()
+		}
+		if redisErr != nil {
+			if code == http.StatusOK {
+				body["status"] = "degraded"
+			}
+			body["redis"] = redisErr.Error()
+		}
+		c.JSON(code, body)
+	}
 }

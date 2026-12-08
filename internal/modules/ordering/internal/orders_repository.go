@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,32 +36,81 @@ func NewOrdersRepository(db *config.Pool) *OrdersRepository {
 // READ
 // ============================================================================
 
-// GetAllOrders mengambil daftar pesanan terbaru.
-//
-// CATATAN: belum ada pagination. Aman untuk data seeder, tapi wajib ditambah
-// sebelum produksi — kalau tidak, satu request bisa menarik puluhan ribu
-// baris sekaligus.
-func (r *OrdersRepository) GetAllOrders(ctx context.Context) ([]Order, error) {
-	query := `SELECT ` + orderColumns + ` FROM orders ORDER BY created_at DESC`
+// GetAllOrders mengambil daftar pesanan dengan filter opsional + pagination.
+func (r *OrdersRepository) GetAllOrders(ctx context.Context, f ListOrdersFilter) ([]Order, int, error) {
+	if f.Page < 1 {
+		f.Page = 1
+	}
+	if f.PerPage < 1 {
+		f.PerPage = defaultOrdersPerPage
+	}
 
-	rows, err := r.db.Query(ctx, query)
+	var (
+		conditions []string
+		args       []any
+		argIdx     = 1
+	)
+
+	if f.Status != nil {
+		conditions = append(conditions, fmt.Sprintf("status = $%d", argIdx))
+		args = append(args, int16(*f.Status))
+		argIdx++
+	}
+	if f.TableID != nil {
+		conditions = append(conditions, fmt.Sprintf("table_id = $%d", argIdx))
+		args = append(args, *f.TableID)
+		argIdx++
+	}
+	if f.From != nil {
+		conditions = append(conditions, fmt.Sprintf("created_at >= $%d", argIdx))
+		args = append(args, *f.From)
+		argIdx++
+	}
+	if f.To != nil {
+		conditions = append(conditions, fmt.Sprintf("created_at < $%d", argIdx))
+		args = append(args, *f.To)
+		argIdx++
+	}
+
+	where := ""
+	if len(conditions) > 0 {
+		where = "WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	var total int
+	countQuery := "SELECT COUNT(*) FROM orders " + where
+	if err := r.db.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, exception.Internal(fmt.Errorf("orders count: %w", err))
+	}
+	if total == 0 {
+		return []Order{}, 0, nil
+	}
+
+	offset := (f.Page - 1) * f.PerPage
+	dataQuery := fmt.Sprintf(
+		"SELECT %s FROM orders %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d",
+		orderColumns, where, argIdx, argIdx+1,
+	)
+	args = append(args, f.PerPage, offset)
+
+	rows, err := r.db.Query(ctx, dataQuery, args...)
 	if err != nil {
-		return nil, exception.Internal(fmt.Errorf("orders list: %w", err))
+		return nil, 0, exception.Internal(fmt.Errorf("orders list: %w", err))
 	}
 	defer rows.Close()
 
-	orders := make([]Order, 0, 32)
+	orders := make([]Order, 0, f.PerPage)
 	for rows.Next() {
 		order, err := scanOrder(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		orders = append(orders, order)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, exception.Internal(fmt.Errorf("orders list rows: %w", err))
+		return nil, 0, exception.Internal(fmt.Errorf("orders list rows: %w", err))
 	}
-	return orders, nil
+	return orders, total, nil
 }
 
 // GetOrderByID mengambil satu pesanan tanpa item-nya.

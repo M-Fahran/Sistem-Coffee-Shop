@@ -21,11 +21,12 @@ const idempotencyHeader = "Idempotency-Key"
 const maxIdempotencyKeyLength = 128
 
 type OrdersController struct {
-	svc *OrdersService
+	svc      *OrdersService
+	payments *PaymentService
 }
 
-func NewOrdersController(svc *OrdersService) *OrdersController {
-	return &OrdersController{svc: svc}
+func NewOrdersController(svc *OrdersService, payments *PaymentService) *OrdersController {
+	return &OrdersController{svc: svc, payments: payments}
 }
 
 // ============================================================================
@@ -130,14 +131,31 @@ func (h *OrdersController) CreateCashierOrder(c *gin.Context) {
 	response.Created(c, "order created successfully", order)
 }
 
-// GetAllOrders GET /api/v1/orders
+// GetAllOrders GET /api/v1/orders?status=&table_id=&from=&to=&page=&per_page=
 func (h *OrdersController) GetAllOrders(c *gin.Context) {
-	orders, err := h.svc.GetAllOrders(c.Request.Context())
+	req, err := bindListOrdersRequest(c)
 	if err != nil {
 		_ = c.Error(err)
 		return
 	}
-	response.OK(c, "orders retrieved successfully", orders)
+
+	filter, err := req.toFilter()
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	orders, total, err := h.svc.GetAllOrders(c.Request.Context(), filter)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	response.Paginated(c, "orders retrieved successfully", orders, response.PageMeta{
+		Page:    filter.Page,
+		PerPage: filter.PerPage,
+		Total:   total,
+	})
 }
 
 // GetOrderDetail GET /api/v1/orders/:id
@@ -154,6 +172,60 @@ func (h *OrdersController) GetOrderDetail(c *gin.Context) {
 		return
 	}
 	response.OK(c, "order retrieved successfully", order)
+}
+
+// ============================================================================
+// Payment instruction (online charge)
+// ============================================================================
+
+// ChargeCustomerOrder POST /api/v1/customer/orders/:id/charge
+//
+// Creates (or returns) the gateway instruction for an online order. Ownership
+// is enforced: the order must belong to the caller's table session.
+func (h *OrdersController) ChargeCustomerOrder(c *gin.Context) {
+	ref, ok := table.CurrentTable(c)
+	if !ok {
+		_ = c.Error(exception.Unauthorized("SESSION_401", "table session required"))
+		return
+	}
+
+	orderID, err := orderIDParam(c)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	order, err := h.svc.GetTableOrder(c.Request.Context(), orderID, ref.ID)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	h.charge(c, &order)
+}
+
+// ChargeOrder POST /api/v1/orders/:id/charge — staff retry for an order.
+func (h *OrdersController) ChargeOrder(c *gin.Context) {
+	orderID, err := orderIDParam(c)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	order, err := h.svc.GetOrderByID(c.Request.Context(), orderID)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	h.charge(c, &order)
+}
+
+func (h *OrdersController) charge(c *gin.Context, order *Order) {
+	instruction, err := h.payments.Charge(c.Request.Context(), order, "")
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	response.OK(c, "payment instruction", instruction)
 }
 
 // updateStatusRequest menerima status sebagai string ("preparing"), bukan

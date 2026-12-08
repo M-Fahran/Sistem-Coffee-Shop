@@ -1,12 +1,14 @@
 package bootstrap
 
 import (
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"coffeeshop/internal/config"
+	"coffeeshop/internal/middleware"
 	"coffeeshop/internal/router"
 	"coffeeshop/internal/support/exception"
 )
@@ -32,11 +34,14 @@ func buildHTTPServer(cfg *config.Config, deps *dependencies) (*http.Server, erro
 	// Validator setup — pakai json tag name di error messages
 	exception.RegisterJSONTagName()
 
-	// Build Gin engine with default middleware (Logger + Recovery)
-	route := gin.Default()
-
-	// Add custom middleware
-	route.Use(exception.ErrorHandler())
+	// gin.New(): routing only; logging is the structured AccessLog below.
+	route := gin.New()
+	route.Use(
+		middleware.RequestID(),
+		exception.Recovery(),
+		middleware.AccessLog(slog.Default()),
+		exception.ErrorHandler(),
+	)
 
 	// Wire routes
 	if err := router.SetupRouter(route, deps.pool, deps.rdb, cfg); err != nil {

@@ -61,12 +61,13 @@ ordering and settlement layer, not the ledger.
 - Inventory forecasting; only stock decrement/restore on order lifecycle.
 - Multi-tenant / multi-branch. One café, one database.
 - Native mobile apps; the customer surface is mobile web.
-- Keycloak as the default identity provider (available as an optional profile).
+- Customer accounts in Keycloak; customers use only a table session.
 
 ## 5. Functional requirements
 
 ### FR-1 Identity and access
-- FR-1.1 Staff/admin authenticate and receive a scoped token (role: cashier, admin).
+- FR-1.1 Staff/admin authenticate through Keycloak and receive a scoped access
+  token (realm roles: admin, cashier).
 - FR-1.2 A customer obtains access only by presenting a valid table QR token.
 - FR-1.3 Sessions can be revoked; revocation takes effect before the token expires.
 - FR-1.4 Role and table-session checks happen at the API boundary, not the UI.
@@ -182,8 +183,8 @@ examples that unblock development.
 - Go 1.25, gin, pgx (Postgres 18), Redis 8, JWT.
 - Architecture: **modular monolith** (see the implementation workflow for the
   boundary rules).
-- Local runtime: Docker Compose (`api`, `postgres`, `redis`, `mailpit`, optional
-  `keycloak`).
+- Local runtime: Docker Compose (`api`, `postgres`, `redis`, `mailpit`,
+  `keycloak` — required for staff authentication).
 - Money in integer minor units; timestamps in UTC.
 
 ## 9. Assumptions and open questions

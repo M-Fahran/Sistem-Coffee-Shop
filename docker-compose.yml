@@ -1,11 +1,14 @@
 # ============================================================================
 # Coffeeshop — development infrastructure
 #
-#   docker compose up -d --build            → semua termasuk aplikasi Go
-#   docker compose --profile auth up -d     → + keycloak
+#   docker compose up -d --build            → semua (api, db, redis, keycloak)
 #   docker compose logs -f api              → lihat log aplikasi
 #   docker compose down                     → matikan (data tetap)
-#   docker compose down -v                  → HAPUS SEMUA DATA
+#   docker compose down -v                  → HAPUS SEMUA DATA (termasuk DB Keycloak)
+#
+# Staff auth memakai Keycloak (realm `coffeeshop`). Keycloak membuat DB
+# `keycloak_db` lewat init script Postgres; kalau volume Postgres sudah ada
+# sebelum init script ditambahkan, jalankan `make reset` sekali.
 #
 # Ubah kode → air otomatis rebuild & restart. Tidak perlu restart container.
 # Rebuild image hanya perlu kalau go.mod atau Containerfile berubah.
@@ -16,7 +19,7 @@
 #
 # Port:
 #   5432  postgres      6379  redis
-#   8080  aplikasi Go   8081  keycloak (profile auth)
+#   8080  aplikasi Go   8081  keycloak (staff auth)
 #   8082  adminer       8025  mailpit UI      1025  mailpit SMTP
 # ============================================================================
 
@@ -49,7 +52,12 @@ x-go-base: &go-base
     DB_HOST: postgres
     REDIS_ADDR: redis:6379
     MAIL_HOST: mailpit
+    # Issuer tetap host-facing (KC_HOSTNAME); JWKS/token memakai alamat internal.
+    KEYCLOAK_ISSUER: http://localhost:8081/realms/coffeeshop
     KEYCLOAK_JWKS_URL: http://keycloak:8080/realms/coffeeshop/protocol/openid-connect/certs
+    KEYCLOAK_TOKEN_URL: http://keycloak:8080/realms/coffeeshop/protocol/openid-connect/token
+    KEYCLOAK_CLIENT_ID: coffeeshop-api
+    KEYCLOAK_CLIENT_SECRET: coffeeshop-api-secret
 
 services:
 
@@ -66,6 +74,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      keycloak:
+        condition: service_started
 
   # ==========================================================================
   # TOOLS — container sekali-pakai untuk migrasi, seed, go mod tidy, dll.
@@ -156,13 +166,12 @@ services:
       - "8025:8025"
 
   # ==========================================================================
-  # KEYCLOAK — BELUM AKTIF.
-  # Nyalakan nanti dengan:  docker compose --profile auth up -d
+  # KEYCLOAK — Identity Provider untuk staff (admin/cashier).
+  # Realm `coffeeshop` di-import dari ./deploy/keycloak/realm.
   # ==========================================================================
   keycloak:
     image: quay.io/keycloak/keycloak:latest
     container_name: coffeeshop_keycloak
-    profiles: ["auth"]
     restart: unless-stopped
     command: ["start-dev", "--import-realm"]
     environment:

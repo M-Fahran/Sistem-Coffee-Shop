@@ -19,6 +19,7 @@ type Config struct {
 	CORS     CORSConfig
 	Payment  PaymentConfig // ⬅ baru
 	Mail     MailConfig    // ⬅ baru
+	Keycloak KeycloakConfig
 }
 
 type AppConfig struct {
@@ -140,6 +141,7 @@ func Load() (*Config, error) {
 			ShopName:  loader.must("APP_NAME"),
 		},
 	}
+	cfg.Keycloak = loadKeycloak()
 
 	if err := loader.err(); err != nil {
 		return nil, fmt.Errorf("config: missing or invalid env vars:\n%w", err)

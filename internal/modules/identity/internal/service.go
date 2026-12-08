@@ -5,99 +5,160 @@ import (
 	"errors"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"coffeeshop/internal/config"
 	"coffeeshop/internal/support/exception"
 )
 
-// dummyHash dipakai saat email tidak ditemukan, supaya waktu respons login
-// untuk "email salah" dan "password salah" sama-sama menanggung biaya bcrypt.
-// Tanpa ini, selisih waktu respons (~60 ms) membocorkan email mana yang
-// terdaftar di sistem.
-var dummyHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
-
-// revocations adalah bagian RevocationStore yang dipakai modul ini. Berupa
-// interface supaya service bisa diuji tanpa Redis.
-type revocations interface {
-	CurrentEpoch(ctx context.Context, scope string) (int64, error)
-	BumpEpoch(ctx context.Context, scope string) (int64, error)
-	Revoke(ctx context.Context, jti string, expiresAt time.Time) error
-}
-
+// Service authenticates staff through Keycloak and maps a verified token to a
+// provisioned local user (the profile rows orders/payments reference).
 type Service struct {
-	repo   *Repository
-	tokens *TokenManager
-	rev    revocations
+	repo *Repository
+	kc   *Keycloak
 }
 
-func NewService(repo *Repository, tokens *TokenManager, rev revocations) *Service {
-	return &Service{repo: repo, tokens: tokens, rev: rev}
+func NewService(repo *Repository, kc *Keycloak) *Service {
+	return &Service{repo: repo, kc: kc}
 }
 
-// AuthResult adalah hasil login yang siap dipakai handler.
+// AuthResult is the result of a login, ready for the handler.
 type AuthResult struct {
-	User      *User
 	Token     string
 	ExpiresAt time.Time
+	User      *User
+	Roles     []string
+	Primary   string
 }
 
-// Auth memvalidasi kredensial dan menerbitkan access token.
-//
-// Semua kegagalan mengembalikan pesan yang sama ("invalid credentials").
-// Membedakan "email tidak terdaftar", "password salah", dan "akun nonaktif"
-// memudahkan penyerang memetakan akun yang ada.
-func (s *Service) Auth(ctx context.Context, req LoginRequest) (*AuthResult, error) {
-	invalid := exception.Unauthorized("AUTH_401", "invalid credentials")
+// Principal is an authenticated staff request.
+type Principal struct {
+	UserID  int64
+	Email   string
+	Subject string
+	Roles   []string
+	Primary string
+}
 
-	user, err := s.repo.GetUserByEmail(ctx, req.Email)
+// Login performs the Keycloak password grant and resolves the local profile.
+func (s *Service) Login(ctx context.Context, email, password string) (*AuthResult, error) {
+	token, expiresAt, err := s.kc.Login(ctx, email, password)
 	if err != nil {
-		if errors.Is(err, config.ErrNoRows) {
-			// Tetap jalankan bcrypt agar waktu respons konsisten.
-			_ = bcrypt.CompareHashAndPassword(dummyHash, []byte(req.Password))
-			return nil, invalid
+		if errors.Is(err, ErrInvalidCredentials) {
+			return nil, exception.Unauthorized("AUTH_401", "invalid credentials")
 		}
 		return nil, exception.Internal(err)
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password)); err != nil {
-		return nil, invalid
-	}
-	if !user.IsActive {
-		return nil, invalid
-	}
-
-	// Epoch pencabutan ditanam di token. Kalau nanti seluruh session user ini
-	// dicabut, epoch di Redis naik dan token lama otomatis ditolak.
-	epoch, err := s.rev.CurrentEpoch(ctx, userScope(user.ID))
-	if err != nil {
-		// Redis bermasalah bukan alasan menolak login. Token tetap terbit
-		// dengan epoch 0; konsekuensinya pencabutan massal sebelumnya tidak
-		// terbawa sampai Redis pulih.
-		epoch = 0
-	}
-
-	signed, expiresAt, err := s.tokens.Issue(user.ID, user.Role.String(), epoch)
+	claims, err := s.kc.Verify(ctx, token)
 	if err != nil {
 		return nil, exception.Internal(err)
 	}
 
-	return &AuthResult{User: user, Token: signed, ExpiresAt: expiresAt}, nil
+	user, roles, err := s.resolve(ctx, claims)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AuthResult{
+		Token:     token,
+		ExpiresAt: expiresAt,
+		User:      user,
+		Roles:     roles,
+		Primary:   primaryRole(roles),
+	}, nil
 }
 
-// Logout mencabut satu token saja — perangkat lain tetap login.
-func (s *Service) Logout(ctx context.Context, jti string, expiresAt time.Time) error {
-	if err := s.rev.Revoke(ctx, jti, expiresAt); err != nil {
-		return exception.Internal(err)
+// Authenticate verifies a bearer token on every staff request.
+func (s *Service) Authenticate(ctx context.Context, raw string) (*Principal, error) {
+	claims, err := s.kc.Verify(ctx, raw)
+	if err != nil {
+		return nil, exception.Unauthorized("AUTH_401", "invalid or expired token")
 	}
-	return nil
+
+	user, roles, err := s.resolve(ctx, claims)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Principal{
+		UserID:  user.ID,
+		Email:   user.Email,
+		Subject: claims.Subject,
+		Roles:   roles,
+		Primary: primaryRole(roles),
+	}, nil
 }
 
-// RevokeAllSessions mematikan seluruh token milik satu user sekaligus.
-// Dipakai kalau akun dicurigai bocor atau staff berhenti bekerja.
-func (s *Service) RevokeAllSessions(ctx context.Context, userID int64) error {
-	if _, err := s.rev.BumpEpoch(ctx, userScope(userID)); err != nil {
-		return exception.Internal(err)
+// resolve links the Keycloak identity to a provisioned employee. A valid token
+// for an unknown email is 403 — Keycloak authenticates, the local directory
+// authorizes employment.
+func (s *Service) resolve(ctx context.Context, c *Claims) (*User, []string, error) {
+	if c.Subject == "" {
+		return nil, nil, exception.Unauthorized("AUTH_401", "invalid token subject")
 	}
-	return nil
+
+	email := c.Email
+	if email == "" {
+		email = c.Username
+	}
+
+	user, err := s.repo.GetByKeycloakSub(ctx, c.Subject)
+	if err != nil && !errors.Is(err, config.ErrNoRows) {
+		return nil, nil, exception.Internal(err)
+	}
+
+	if user == nil {
+		user, err = s.repo.GetByEmail(ctx, email)
+		if errors.Is(err, config.ErrNoRows) {
+			return nil, nil, exception.Forbidden("AUTH_403", "staff account not provisioned")
+		}
+		if err != nil {
+			return nil, nil, exception.Internal(err)
+		}
+		// Best effort: a failed link is retried on the next request.
+		_ = s.repo.LinkKeycloakSub(ctx, user.ID, c.Subject)
+	}
+
+	if !user.IsActive {
+		return nil, nil, exception.Forbidden("AUTH_403", "staff account is disabled")
+	}
+
+	roles := recognizedRoles(c.RealmAccess.Roles)
+	if len(roles) == 0 {
+		return nil, nil, exception.Forbidden("AUTH_403", "no recognized role")
+	}
+	return user, roles, nil
+}
+
+// recognizedRoles keeps only roles this API understands.
+func recognizedRoles(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, 2)
+	for _, r := range raw {
+		if r != "admin" && r != "cashier" {
+			continue
+		}
+		if _, dup := seen[r]; dup {
+			continue
+		}
+		seen[r] = struct{}{}
+		out = append(out, r)
+	}
+	return out
+}
+
+func primaryRole(roles []string) string {
+	for _, r := range roles {
+		if r == "admin" {
+			return "admin"
+		}
+	}
+	for _, r := range roles {
+		if r == "cashier" {
+			return "cashier"
+		}
+	}
+	if len(roles) > 0 {
+		return roles[0]
+	}
+	return ""
 }

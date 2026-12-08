@@ -28,14 +28,14 @@ func ErrorHandler() gin.HandlerFunc {
 		var ex *Exception
 		if errors.As(err, &ex) {
 			if ex.Code >= http.StatusInternalServerError {
-				log.Printf("[ERROR] %s %s → %v", c.Request.Method, c.Request.URL.Path, ex.Err)
+				log.Printf("[ERROR] request_id=%s %s %s → %v", requestID(c), c.Request.Method, c.Request.URL.Path, ex.Err)
 			}
 			c.JSON(ex.Code, response.Error(ex.Code, ex.ErrorCode, ex.Message, ex.Details))
 			return
 		}
 
 		// Unknown error — 500.
-		log.Printf("[ERROR] %s %s → unhandled: %v", c.Request.Method, c.Request.URL.Path, err)
+		log.Printf("[ERROR] request_id=%s %s %s → unhandled: %v", requestID(c), c.Request.Method, c.Request.URL.Path, err)
 		c.JSON(
 			http.StatusInternalServerError,
 			response.Error(http.StatusInternalServerError, "SYS_500", "internal server error", nil),
@@ -46,10 +46,21 @@ func ErrorHandler() gin.HandlerFunc {
 // Recovery replaces Gin's default recovery with consistent JSON output.
 func Recovery() gin.HandlerFunc {
 	return gin.CustomRecovery(func(c *gin.Context, recovered any) {
-		log.Printf("[PANIC] %s %s → %v", c.Request.Method, c.Request.URL.Path, recovered)
+		log.Printf("[PANIC] request_id=%s %s %s → %v", requestID(c), c.Request.Method, c.Request.URL.Path, recovered)
 		c.AbortWithStatusJSON(
 			http.StatusInternalServerError,
 			response.Error(http.StatusInternalServerError, "SYS_500", "internal server error", nil),
 		)
 	})
+}
+
+// requestID reads the value set by middleware.RequestID without importing the
+// middleware package (avoids a dependency direction from exception → middleware).
+func requestID(c *gin.Context) string {
+	if v, ok := c.Get("request_id"); ok {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return "-"
 }
