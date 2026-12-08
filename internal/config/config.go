@@ -17,8 +17,8 @@ type Config struct {
 	Redis    RedisConfig
 	JWT      JWTConfig
 	CORS     CORSConfig
-	Payment  PaymentConfig   // ⬅ baru
-	Mail     MailConfig      // ⬅ baru
+	Payment  PaymentConfig // ⬅ baru
+	Mail     MailConfig    // ⬅ baru
 }
 
 type AppConfig struct {
@@ -123,7 +123,7 @@ func Load() (*Config, error) {
 		CORS: CORSConfig{
 			AllowedOrigins: splitCSV(loader.must("CORS_ALLOWED_ORIGINS")),
 		},
-				Payment: PaymentConfig{
+		Payment: PaymentConfig{
 			Provider:     loader.must("PAYMENT_PROVIDER"),
 			ServerKey:    loader.optional("PAYMENT_SERVER_KEY"),
 			IsProduction: strings.EqualFold(loader.must("APP_ENV"), "production"),
@@ -139,7 +139,6 @@ func Load() (*Config, error) {
 			FromEmail: loader.must("MAIL_FROM_EMAIL"),
 			ShopName:  loader.must("APP_NAME"),
 		},
- 
 	}
 
 	if err := loader.err(); err != nil {
@@ -161,7 +160,7 @@ func (c *Config) validate() error {
 	}
 	if err := c.Database.validate(c.IsProduction()); err != nil {
 		errs = append(errs, fmt.Errorf("database: %w", err))
-		
+
 	}
 	if err := c.Payment.validate(c.IsProduction()); err != nil {
 		errs = append(errs, fmt.Errorf("payment: %w", err))
@@ -211,7 +210,7 @@ func (p PaymentConfig) validate(isProd bool) error {
 	}
 	return nil
 }
- 
+
 func (m MailConfig) validate() error {
 	switch m.Driver {
 	case "smtp":

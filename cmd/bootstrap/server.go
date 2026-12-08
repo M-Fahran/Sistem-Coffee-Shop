@@ -21,8 +21,9 @@ const (
 )
 
 // buildHTTPServer constructs the HTTP server with all middleware and routes.
-// The returned *http.Server is ready to ListenAndServe.
-func buildHTTPServer(cfg *config.Config, deps *dependencies) *http.Server {
+// The returned *http.Server is ready to ListenAndServe. Wiring errors (for
+// example a module refused to start) are returned, not swallowed.
+func buildHTTPServer(cfg *config.Config, deps *dependencies) (*http.Server, error) {
 	// Set Gin mode based on environment
 	if cfg.IsProduction() {
 		gin.SetMode(gin.ReleaseMode)
@@ -38,7 +39,9 @@ func buildHTTPServer(cfg *config.Config, deps *dependencies) *http.Server {
 	route.Use(exception.ErrorHandler())
 
 	// Wire routes
-	router.SetupRouter(route, deps.pool, deps.rdb, cfg)
+	if err := router.SetupRouter(route, deps.pool, deps.rdb, cfg); err != nil {
+		return nil, err
+	}
 
 	// HTTP server with security timeouts
 	return &http.Server{
@@ -48,5 +51,5 @@ func buildHTTPServer(cfg *config.Config, deps *dependencies) *http.Server {
 		ReadTimeout:       httpReadTimeout,
 		WriteTimeout:      httpWriteTimeout,
 		IdleTimeout:       httpIdleTimeout,
-	}
+	}, nil
 }

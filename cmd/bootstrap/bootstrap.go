@@ -5,11 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net/http"
 	"os/signal"
 	"syscall"
 
 	"coffeeshop/internal/config"
+	"coffeeshop/internal/modules/notification"
+	"coffeeshop/internal/modules/ordering"
+	"coffeeshop/internal/modules/table"
+	"coffeeshop/internal/support/mailer"
 )
 
 // Run is the application entry point. It loads config, connects to external
@@ -36,8 +41,14 @@ func Run() error {
 	}
 	defer deps.Close()
 
+	// Background workers live for the life of the process and stop on ctx.
+	startNotificationWorker(ctx, cfg, deps)
+
 	// 4. Build HTTP server with all middleware + routes wired
-	srv := buildHTTPServer(cfg, deps)
+	srv, err := buildHTTPServer(cfg, deps)
+	if err != nil {
+		return fmt.Errorf("build http server: %w", err)
+	}
 
 	// 5. Run server with graceful shutdown
 	return runServer(ctx, srv, cfg)
@@ -84,6 +95,38 @@ func buildDependencies(ctx context.Context, cfg *config.Config) (*dependencies, 
 	log.Println("redis connected")
 
 	return deps, nil
+}
+
+// startNotificationWorker builds the outbox worker's read dependencies and
+// starts it. The worker reads orders through ordering and table numbers
+// through table, so it never touches another module's tables directly.
+func startNotificationWorker(ctx context.Context, cfg *config.Config, deps *dependencies) {
+	logger := slog.Default()
+
+	notification.NewModule(
+		deps.pool,
+		ordering.NewReadAPI(deps.pool),
+		table.NewReader(deps.pool),
+		newMailer(cfg.Mail, logger),
+		logger,
+		cfg.Mail.ShopName,
+	).Start(ctx)
+}
+
+// newMailer selects SMTP or log delivery from config. Local development uses
+// the log driver; Mailpit can be used with the smtp driver.
+func newMailer(cfg config.MailConfig, log *slog.Logger) mailer.Mailer {
+	if cfg.Driver == "smtp" {
+		return mailer.NewSMTPMailer(mailer.SMTPConfig{
+			Host:      cfg.Host,
+			Port:      cfg.Port,
+			Username:  cfg.Username,
+			Password:  cfg.Password,
+			FromName:  cfg.FromName,
+			FromEmail: cfg.FromEmail,
+		})
+	}
+	return mailer.NewLogMailer(log)
 }
 
 // runServer starts the HTTP server in a goroutine and blocks until either:

@@ -1,0 +1,56 @@
+# ============================================================================
+# .dockerignore — dibaca Docker saat `docker build`.
+#
+# Dua tujuan: mempercepat build (context lebih kecil) dan mencegah rahasia
+# ikut tersimpan permanen di layer image.
+# ============================================================================
+
+# --- Git --------------------------------------------------------------------
+# Biasanya folder terbesar di context. Containerfile pakai
+# GOFLAGS=-buildvcs=false, jadi Go tidak membutuhkannya.
+.git
+.gitignore
+.github
+
+# --- Rahasia ----------------------------------------------------------------
+# WAJIB. Kalau .env ikut ter-COPY, kredensial DB dan secret JWT bisa dibaca
+# siapa pun lewat `docker history`.
+.env
+.env.*
+env.txt
+*.pem
+*.key
+
+# --- Infrastruktur & artefak dev --------------------------------------------
+compose.yaml
+compose.*.yaml
+docker-compose*.yml
+deploy/
+scripts/
+Containerfile
+Dockerfile
+.containerignore
+.dockerignore
+Makefile
+tmp/
+bin/
+dist/
+vendor/
+*.exe
+*.out
+
+# --- Editor & OS ------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# --- Dokumentasi & test -----------------------------------------------------
+*.md
+docs/
+postman/
+coverage.out
+*.test
+
+# --- Frontend (kalau nanti satu repo) ---------------------------------------
+node_modules/

@@ -3,12 +3,12 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"github.com/joho/godotenv"
+	_ "github.com/lib/pq"
 	"log"
 	"os"
 	"path/filepath"
 	"sort"
-
-	_ "github.com/lib/pq"
 )
 
 func main() {
@@ -17,7 +17,18 @@ func main() {
 
 	fmt.Println("⏳ Menghubungkan ke database...")
 
-	dsn := "host=localhost user=root password=123 dbname=coffeeshop_db port=5432 sslmode=disable"
+	_ = godotenv.Load()
+
+	dsn := fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s",
+		envOr("DB_HOST", "localhost"),
+		envOr("DB_PORT", "5432"),
+		envOr("DB_USER", "root"),
+		envOr("DB_PASSWORD", "123"),
+		envOr("DB_NAME", "coffeeshop_db"),
+		envOr("DB_SSLMODE", "disable"),
+	)
+
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		log.Fatalf("❌ Gagal inisiasi koneksi: %v\n", err)
@@ -40,12 +51,12 @@ func main() {
 	// ==========================================
 	if isReset {
 		fmt.Println("\n⚠️ MENGAKTIFKAN MODE RESET: Menghapus tabel lama...")
-		
+
 		downFiles, err := filepath.Glob(filepath.Join(migrationsDir, "*.down.sql"))
 		if err == nil && len(downFiles) > 0 {
 			// Urutkan dari belakang (Z-A) karena menghapus tabel harus dari ujung relasi
 			sort.Sort(sort.Reverse(sort.StringSlice(downFiles)))
-			
+
 			for _, file := range downFiles {
 				fmt.Printf("   🗑️ Mengeksekusi Drop: %s\n", filepath.Base(file))
 				content, err := os.ReadFile(file)
@@ -87,4 +98,11 @@ func main() {
 	}
 
 	fmt.Println("\n🚀 MIGRATION SUCCESS! Database siap digunakan.")
+}
+
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
