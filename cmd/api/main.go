@@ -1,9 +1,9 @@
 package main
 
 import (
+	"coffeeshop/cmd/bootstrap"
 	"log"
 	"os"
-	"coffeeshop/cmd/bootstrap"
 )
 
 func main() {

@@ -34,3 +34,7 @@ Thumbs.db
 
 /.postgres_data/
 /.redis_data/
+
+deploy/*
+
+tmp/*

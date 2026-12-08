@@ -1,130 +1,69 @@
 package router
 
 import (
-	"log/slog"   
-	"coffeeshop/internal/config"
-	"coffeeshop/internal/controller"
-	"coffeeshop/internal/middleware"
-	"coffeeshop/internal/repository"
-	"coffeeshop/internal/service"
-	"coffeeshop/internal/support/cache"   // ⬅ TAMBAH
+	"fmt"
+	"log/slog"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
+
+	"coffeeshop/internal/config"
+	"coffeeshop/internal/modules/catalog"
+	"coffeeshop/internal/modules/identity"
+	"coffeeshop/internal/modules/ordering"
+	"coffeeshop/internal/modules/table"
+	"coffeeshop/internal/support/cache"
+	"coffeeshop/internal/support/httpx"
 )
 
-func SetupRouter(r *gin.Engine, pool *pgxpool.Pool, redisClient *redis.Client, cfg *config.Config) {
-	userRepo := repository.NewUserRepository(pool)
-	userService := service.NewUserService(userRepo, cfg.JWT.Secret)
-	userController := controller.NewUserHandler(userService)
+// SetupRouter menyusun seluruh pohon rute. Composition root ada di sini:
+// modul tidak membuat group atau memasang auth sendiri, mereka hanya
+// mendaftarkan rutenya ke group yang sudah disiapkan.
+func SetupRouter(r *gin.Engine, pool *config.Pool, rdb *config.RedisClient, cfg *config.Config) error {
+	log := slog.Default()
+	rev := cache.NewRevocationStore(rdb)
 
-	productRepo := repository.NewProductRepository(pool)
-	categoriesRepo := repository.NewCategoriesRepository(pool)
-
-	productService := service.NewProductService(productRepo, categoriesRepo, redisClient)
-	productController := controller.NewProductController(productService)
-
-	categoriesService := service.NewCategoriesService(categoriesRepo)
-	categoriesController := controller.NewCategoriesController(categoriesService)
-
-	productAddOnRepo := repository.NewProductAddOnRepository(pool)
-	productAddOnService := service.NewProductAddOnService(productAddOnRepo)
-	productAddOnController := controller.NewProductAddOnController(productAddOnService)
-
-	ordersRepo := repository.NewOrdersRepository(pool)
-	ordersService := service.NewOrdersService(ordersRepo)
-	ordersController := controller.NewOrdersController(ordersService)
-
-	tableRepo := repository.NewTableRepository(pool)
-	tableCache := cache.NewTableCache(redisClient)
-	tableService := service.NewTableService(tableRepo, tableCache,slog.Default())
-	tableController := controller.NewTableController(tableService)
-
-	admin := r.Group("/admin")
-	{
-		admin.POST("/login", userController.Login)
-		adminRoutes := admin.Group("/")
-		adminRoutes.Use(middleware.RequireAuth(cfg), middleware.RequireAdmin())
-		{
-			adminRoutes.GET("/products", productController.GetAllProducts)
-			adminRoutes.POST("/products", productController.CreateProduct)
-			adminRoutes.PUT("/products/:id", productController.UpdateProduct)
-			adminRoutes.DELETE("/products/:id", productController.DeleteProduct)
-
-			adminRoutes.GET("/productsAddOn", productAddOnController.GetAllProductsAddOn)
-			adminRoutes.POST("/productsAddOn", productAddOnController.CreateProductAddOn)
-			adminRoutes.PUT("/productsAddOn/:id", productAddOnController.UpdateProductAddOn)
-			adminRoutes.DELETE("/productsAddOn/:id", productAddOnController.DeleteProductAddOn)
-
-			adminRoutes.GET("/orders", ordersController.GetAllOrders)
-			adminRoutes.GET("/orders/:id", ordersController.GetOrderDetail)
-
-			adminRoutes.GET("/categories", categoriesController.GetAllCategories)
-			adminRoutes.POST("/categories", categoriesController.CreateCategories)
-			adminRoutes.PUT("/categories/:id", categoriesController.UpdateCategories)
-			adminRoutes.DELETE("/categories/:id", categoriesController.DeleteCategories)
-		}
+	identityMod, err := identity.New(identity.Deps{
+		Config:     cfg,
+		Pool:       pool,
+		Redis:      rdb,
+		Revocation: rev,
+	})
+	if err != nil {
+		return fmt.Errorf("identity module: %w", err)
 	}
 
-	user := r.Group("/user")
-	{
-		user.GET("/products", productController.GetAllProducts)
-	}
-	table := r.Group("/tables")
-	{
-		table.GET(
-			"", 
-			middleware.RateLimitGet(redisClient),
-			tableController.List,
-		)
-		table.GET(
-			"/:id", 
-			middleware.RateLimitGet(redisClient),
-			tableController.GetByID,
-		)
-		table.POST(
-			"", 
-			middleware.RateLimitCreate(redisClient),
-			tableController.Create,
-		)
-		table.PATCH(
-			"/:id", 
-			middleware.RateLimitUpdate(redisClient),
-			tableController.Update,
-		)
-		table.DELETE(
-			"/:id", 
-			middleware.RateLimitDelete(redisClient),
-			tableController.Delete,
-		)
-		// table.POST("/bulk-delete", tableController.BulkDelete)
+	tableMod := table.NewModule(pool, rdb, cfg, rev, log)
+	catalogMod := catalog.NewModule(pool, rdb)
+	orderingMod := ordering.NewModule(pool, rdb, cfg, log)
+
+	public := r.Group("/api/v1")
+
+	// Staff: token admin/kasir. Admin adalah staff + role.
+	staff := public.Group("")
+	staff.Use(identityMod.RequireStaff())
+
+	admin := staff.Group("")
+	admin.Use(identityMod.RequireRole(identity.RoleAdmin))
+
+	// Customer: session meja hasil scan QR.
+	customer := public.Group("/customer")
+	customer.Use(tableMod.RequireSession())
+
+	groups := httpx.RouteGroups{
+		Public:   public,
+		Customer: customer,
+		Staff:    staff,
+		Admin:    admin,
 	}
 
+	identityMod.RegisterRoutes(groups)
+	tableMod.RegisterRoutes(groups)
+
+	catalogMod.RegisterStaffRoutes(groups.Staff, rdb)
+	catalogMod.RegisterCustomerRoutes(groups.Customer, rdb)
+	catalogMod.RegisterAdminRoutes(groups.Admin, rdb)
+
+	orderingMod.RegisterRoutes(groups, rdb)
+
+	return nil
 }
-
-// func healthHandler(pool *pgxpool.Pool, rdb *redis.Client, cfg *config.Config) gin.HandlerFunc {
-// 	return func(c *gin.Context) {
-// 		ctx, cancel := context.WithTimeout(c.Request.Context(), healthCheckTimeout)
-// 		defer cancel()
-
-// 		status := gin.H{
-// 			"app":      "ok",
-// 			"database": "ok",
-// 			"redis":    "ok",
-// 		}
-// 		httpStatus := http.StatusOK
-
-// 		if err := pool.Ping(ctx); err != nil {
-// 			status["database"] = "error: " + err.Error()
-// 			httpStatus = http.StatusServiceUnavailable
-// 		}
-
-// 		if err := rdb.Ping(ctx).Err(); err != nil {
-// 			status["redis"] = "error: " + err.Error()
-// 			httpStatus = http.StatusServiceUnavailable
-// 		}
-
-// 		c.JSON(httpStatus, status)
-// 	}
-// }

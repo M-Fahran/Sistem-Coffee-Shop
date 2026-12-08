@@ -1,0 +1,266 @@
+//go:build smoke
+
+// Package smoke is an end-to-end check run against a live server and a seeded
+// database. It is excluded from normal builds/tests by the "smoke" build tag.
+//
+//	podman run --rm --network=host ... go test -tags smoke ./internal/smoke -v
+package smoke
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const base = "http://localhost:8080/api/v1"
+
+func request(t *testing.T, method, path, token string, body any) (int, map[string]any) {
+	return doRequest(t, method, path, token, body, nil)
+}
+
+func requestKey(t *testing.T, method, path, token, key string, body any) (int, map[string]any) {
+	return doRequest(t, method, path, token, body, map[string]string{"Idempotency-Key": key})
+}
+
+func doRequest(t *testing.T, method, path, token string, body any, headers map[string]string) (int, map[string]any) {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, base+path, r)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out
+}
+
+func login(t *testing.T, email string) string {
+	t.Helper()
+	status, body := request(t, "POST", "/auth/login", "", map[string]string{
+		"email": email, "password": "password123",
+	})
+	if status != 200 {
+		t.Fatalf("login %s: status %d body %v", email, status, body)
+	}
+	data, _ := body["data"].(map[string]any)
+	tok, _ := data["token"].(string)
+	if tok == "" {
+		t.Fatalf("login %s: empty token", email)
+	}
+	return tok
+}
+
+func TestEndToEnd(t *testing.T) {
+	admin := login(t, "bimbim@coffeeshop.id")
+	cashier := login(t, "budi@coffeeshop.id")
+
+	// Auth boundary.
+	if status, _ := request(t, "GET", "/orders", "", nil); status != 401 {
+		t.Fatalf("orders without token: status %d, want 401", status)
+	}
+	if status, _ := request(t, "GET", "/orders", admin, nil); status != 200 {
+		t.Fatalf("orders with admin token: status %d, want 200", status)
+	}
+
+	// Get an active table's QR token via the admin endpoint.
+	_, tables := request(t, "GET", "/tables", admin, nil)
+	data, _ := tables["data"].(map[string]any)
+	items, _ := data["items"].([]any)
+	if len(items) == 0 {
+		t.Fatal("no tables returned by seed")
+	}
+	qr, _ := items[0].(map[string]any)["qr_token"].(string)
+	if qr == "" {
+		t.Fatal("table has empty qr_token")
+	}
+
+	// Exchange QR for a customer session.
+	status, sess := request(t, "POST", "/qr/"+qr+"/session", "", nil)
+	if status != 200 {
+		t.Fatalf("qr session: status %d body %v", status, sess)
+	}
+	sessData, _ := sess["data"].(map[string]any)
+	sessionToken, _ := sessData["session_token"].(string)
+	if sessionToken == "" {
+		t.Fatal("empty session token")
+	}
+
+	// Menu must be readable with the table session.
+	status, menu := request(t, "GET", "/customer/menu", sessionToken, nil)
+	if status != 200 {
+		t.Fatalf("menu: status %d", status)
+	}
+	products := sliceOf(menu["data"])
+	if len(products) == 0 {
+		t.Fatal("menu returned no products")
+	}
+
+	var pid, aid int64
+	for _, p := range products {
+		pm, _ := p.(map[string]any)
+		id := int64(pm["id"].(float64))
+		if addons, ok := pm["addons"].([]any); ok && len(addons) > 0 {
+			pid = id
+			aid = int64(addons[0].(map[string]any)["id"].(float64))
+			break
+		}
+	}
+	if pid == 0 {
+		// Fall back to a product with no add-on.
+		pm := products[0].(map[string]any)
+		pid = int64(pm["id"].(float64))
+	}
+
+	orderBody := map[string]any{
+		"customer_name":  "Smoke Test",
+		"customer_email": "smoke@example.com",
+		"payment_method": "cash",
+		"items": []map[string]any{{
+			"product_id": pid,
+			"quantity":   1,
+			"addon_ids":  addonIDs(aid),
+		}},
+	}
+
+	// Place the order (cash).
+	key := fmt.Sprintf("smoke-%d", time.Now().UnixNano())
+	status, o1 := requestKey(t, "POST", "/customer/orders", sessionToken, key, orderBody)
+	if status != 201 {
+		t.Fatalf("create order: status %d body %v", status, o1)
+	}
+	orderID := int64(o1["data"].(map[string]any)["id"].(float64))
+
+	// Idempotency: the same key returns the same order.
+	status, o2 := requestKey(t, "POST", "/customer/orders", sessionToken, key, orderBody)
+	if status != 201 {
+		t.Fatalf("retry order: status %d", status)
+	}
+	if got := int64(o2["data"].(map[string]any)["id"].(float64)); got != orderID {
+		t.Fatalf("idempotency broken: first=%d retry=%d", orderID, got)
+	}
+
+	// Cashier settles cash.
+	path := fmt.Sprintf("/orders/%d/settle-cash", orderID)
+	if status, body := request(t, "POST", path, cashier, nil); status != 200 {
+		t.Fatalf("settle cash: status %d body %v", status, body)
+	}
+
+	// Order is confirmed after settlement.
+	status, got := request(t, "GET", fmt.Sprintf("/orders/%d", orderID), cashier, nil)
+	if status != 200 {
+		t.Fatalf("read order: status %d", status)
+	}
+	order := got["data"].(map[string]any)
+	if order["status"] != "confirmed" {
+		t.Fatalf("order status = %v, want confirmed", order["status"])
+	}
+	t.Logf("cash order %v status=%v items=%d", order["order_number"], order["status"], len(sliceOf(order["items"])))
+
+	// Online payment: webhook must transition exactly once (AC-5).
+	onlineBody := map[string]any{
+		"customer_name":  "Smoke Online",
+		"customer_email": "smoke-online@example.com",
+		"payment_method": "qris",
+		"items": []map[string]any{{
+			"product_id": pid,
+			"quantity":   1,
+			"addon_ids":  addonIDs(aid),
+		}},
+	}
+	status, o3 := requestKey(t, "POST", "/customer/orders", sessionToken,
+		fmt.Sprintf("smoke-qris-%d", time.Now().UnixNano()), onlineBody)
+	if status != 201 {
+		t.Fatalf("create online order: status %d body %v", status, o3)
+	}
+	onlineID := int64(o3["data"].(map[string]any)["id"].(float64))
+
+	ref, amount := paymentRefFor(t, onlineID)
+	notice := map[string]any{"payment_ref": ref, "status": "paid", "amount": amount}
+
+	status, body := request(t, "POST", "/dev/simulate-payment", "", notice)
+	if status == 404 {
+		t.Log("fake gateway not enabled (PAYMENT_PROVIDER != fake); skipping webhook check")
+		return
+	}
+	if status != 200 {
+		t.Fatalf("simulate webhook: status %d body %v", status, body)
+	}
+	// A duplicate delivery must not change anything.
+	if status, body := request(t, "POST", "/dev/simulate-payment", "", notice); status != 200 {
+		t.Fatalf("duplicate webhook: status %d body %v", status, body)
+	}
+	_, od := request(t, "GET", fmt.Sprintf("/orders/%d", onlineID), cashier, nil)
+	if got := od["data"].(map[string]any)["status"]; got != "confirmed" {
+		t.Fatalf("online order status = %v, want confirmed", got)
+	}
+	t.Logf("online order %d confirmed after duplicate webhook", onlineID)
+}
+
+// paymentRefFor reads the payment reference and amount the webhook must echo.
+// Dev-only (build tag smoke); uses the seeded local database.
+func paymentRefFor(t *testing.T, orderID int64) (string, float64) {
+	t.Helper()
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, "postgres://root:123@127.0.0.1:5432/coffeeshop_db?sslmode=disable")
+	if err != nil {
+		t.Fatalf("pgxpool: %v", err)
+	}
+	defer pool.Close()
+
+	var ref string
+	var amount int64
+	err = pool.QueryRow(ctx, `
+		SELECT pt.payment_ref, pt.amount
+		FROM payment_transactions pt
+		JOIN orders o ON o.payment_id = pt.id
+		WHERE o.id = $1`, orderID).Scan(&ref, &amount)
+	if err != nil {
+		t.Fatalf("payment ref for order %d: %v", orderID, err)
+	}
+	return ref, float64(amount)
+}
+
+func sliceOf(v any) []any {
+	if s, ok := v.([]any); ok {
+		return s
+	}
+	if m, ok := v.(map[string]any); ok {
+		if s, ok := m["items"].([]any); ok {
+			return s
+		}
+	}
+	return nil
+}
+
+func addonIDs(id int64) []int64 {
+	if id == 0 {
+		return nil
+	}
+	return []int64{id}
+}

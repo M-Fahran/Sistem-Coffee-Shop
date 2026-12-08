@@ -1,32 +1,195 @@
-version: '3.8'
+# ============================================================================
+# Coffeeshop — development infrastructure
+#
+#   docker compose up -d --build            → semua termasuk aplikasi Go
+#   docker compose --profile auth up -d     → + keycloak
+#   docker compose logs -f api              → lihat log aplikasi
+#   docker compose down                     → matikan (data tetap)
+#   docker compose down -v                  → HAPUS SEMUA DATA
+#
+# Ubah kode → air otomatis rebuild & restart. Tidak perlu restart container.
+# Rebuild image hanya perlu kalau go.mod atau Containerfile berubah.
+#
+# Migrasi & seed:
+#   docker compose run --rm tools go run ./cmd/migration reset
+#   docker compose run --rm tools go run ./cmd/seeder
+#
+# Port:
+#   5432  postgres      6379  redis
+#   8080  aplikasi Go   8081  keycloak (profile auth)
+#   8082  adminer       8025  mailpit UI      1025  mailpit SMTP
+# ============================================================================
+
+name: coffeeshop
+
+# ============================================================================
+# Blok bersama untuk service berbasis toolchain Go.
+# Dipakai ulang oleh `api` dan `tools`.
+# ============================================================================
+x-go-base: &go-base
+  build:
+    context: .
+    dockerfile: Containerfile
+    target: dev
+  image: coffeeshop-api:dev
+  working_dir: /src
+  volumes:
+    # :z (huruf kecil) = label SELinux shared, karena dua container memakai
+    # direktori yang sama. Kalau :Z (kapital), container kedua kena
+    # permission denied.
+    - .:/src:z
+    # Cache di luar container: tanpa ini setiap rebuild air mengkompilasi
+    # ulang seluruh dependensi dari nol.
+    - go_mod:/go/pkg/mod
+    - go_build:/root/.cache/go-build
+  environment:
+    # Override nilai host-specific dari .env. godotenv.Load() tidak menimpa
+    # env var yang sudah ada, jadi nilai di sini menang. Isi .env tetap
+    # memakai localhost supaya masih valid kalau dijalankan langsung di host.
+    DB_HOST: postgres
+    REDIS_ADDR: redis:6379
+    MAIL_HOST: mailpit
+    KEYCLOAK_JWKS_URL: http://keycloak:8080/realms/coffeeshop/protocol/openid-connect/certs
 
 services:
 
-  # DATABASE POSTGRESQL
+  # ==========================================================================
+  # APLIKASI GO — hot reload via air
+  # ==========================================================================
+  api:
+    <<: *go-base
+    container_name: coffeeshop_api
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ==========================================================================
+  # TOOLS — container sekali-pakai untuk migrasi, seed, go mod tidy, dll.
+  # Tidak ikut `up` karena ada di profile "tools".
+  #
+  #   docker compose run --rm tools go run ./cmd/migration reset
+  #   docker compose run --rm tools go mod tidy
+  #   docker compose run --rm tools sh          (shell interaktif)
+  # ==========================================================================
+  tools:
+    <<: *go-base
+    profiles: ["tools"]
+    # CMD `air` dari stage dev otomatis tergantikan oleh argumen yang kamu
+    # berikan ke `docker compose run`, jadi tidak perlu entrypoint override.
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ==========================================================================
+  # POSTGRESQL
+  # ==========================================================================
   postgres:
-    image: postgres:18
+    image: docker.io/library/postgres:18
     container_name: coffeeshop_postgres
     restart: unless-stopped
     environment:
       POSTGRES_USER: root
-      POSTGRES_PASSWORD: 123
+      POSTGRES_PASSWORD: "123"
       POSTGRES_DB: coffeeshop_db
+      # Postgres 18 memindahkan PGDATA ke /var/lib/postgresql/<versi>/docker.
+      PGDATA: /var/lib/postgresql/18/docker
     ports:
       - "5432:5432"
     volumes:
-      - .postgres_data:/var/lib/postgresql/
+      - postgres_data:/var/lib/postgresql
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro,Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U root -d coffeeshop_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  # CACHING REDIS
+  # ==========================================================================
+  # REDIS
+  # Dipakai untuk: idempotency key, table cache, rate limiter,
+  # session revocation (epoch + JTI denylist).
+  # ==========================================================================
   redis:
-    image: redis:8
+    image: docker.io/library/redis:8-alpine
     container_name: coffeeshop_redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
     volumes:
-      - .redis_data:/data
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-# PERSISTENT VOLUMES
+  # ==========================================================================
+  # ADMINER — DB viewer
+  # Login: System=PostgreSQL, Server=postgres, User=root, Password=123
+  # ==========================================================================
+  adminer:
+    image: docker.io/library/adminer:latest
+    container_name: coffeeshop_adminer
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    ports:
+      - "8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ==========================================================================
+  # MAILPIT — SMTP palsu, menangkap invoice email dari outbox worker.
+  # ==========================================================================
+  mailpit:
+    image: docker.io/axllent/mailpit:latest
+    container_name: coffeeshop_mailpit
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
+  # ==========================================================================
+  # KEYCLOAK — BELUM AKTIF.
+  # Nyalakan nanti dengan:  docker compose --profile auth up -d
+  # ==========================================================================
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: coffeeshop_keycloak
+    profiles: ["auth"]
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak_db
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: keycloak
+
+      # WAJIB. Mengunci nilai claim `iss` di token. Tanpa ini, issuer ikut
+      # host yang dipakai saat request, jadi token dari browser dan dari
+      # container punya `iss` berbeda dan validasi backend selalu gagal.
+      KC_HOSTNAME: http://localhost:8081
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+    ports:
+      - "8081:8080"
+    volumes:
+      - ./deploy/keycloak/realm:/opt/keycloak/data/import:ro,Z
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   redis_data:
+  go_mod:
+  go_build:

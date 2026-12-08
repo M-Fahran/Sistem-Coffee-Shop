@@ -12,6 +12,7 @@ type RedisClient = redis.Client
 type RedisZ = redis.Z
 
 var RedisNil = redis.Nil
+
 // Redis client tuning constants.
 //
 // Pool sizing (PoolSize, MinIdleConns) lives in Config because it may vary

@@ -4,15 +4,15 @@ import "time"
 
 type RateLimit struct {
 	Requests int
-	Window time.Duration
+	Window   time.Duration
 }
 
 var (
-	RateLimitLogin = RateLimit{Requests: 5, Window: time.Minute}
+	RateLimitLogin  = RateLimit{Requests: 5, Window: time.Minute}
 	RateLimitLogout = RateLimit{Requests: 30, Window: time.Minute}
-	
+
 	RateLimitGet = RateLimit{Requests: 60, Window: time.Minute}
-	
+
 	RateLimitCreate = RateLimit{Requests: 30, Window: time.Minute}
 	RateLimitUpdate = RateLimit{Requests: 30, Window: time.Minute}
 
